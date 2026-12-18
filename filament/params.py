@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 @dataclass
 class Params:
-    brightness_pct: float = 50.0
-    cluster_radius: int = 3
-    min_cluster_pixels: int = 20
-    movement_radius: int = 20   # размер полуовала движения, px
+    brightness_pct: float = 20.00
+    cluster_radius: int = 0
+    min_cluster_pixels: int = 9
+    movement_radius: int = 20
