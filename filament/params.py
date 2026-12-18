@@ -1,9 +1,10 @@
-"""Параметры обработки: три."""
+"""Параметры обработки."""
 from dataclasses import dataclass
 
 
 @dataclass
 class Params:
-    brightness_pct: float = 20.0   # порог яркости, % от максимума
-    cluster_radius: int = 2        # радиус объединения пикселей, px
-    min_cluster_pixels: int = 15   # минимум пикселей в кластере
+    brightness_pct: float = 50.0
+    cluster_radius: int = 3
+    min_cluster_pixels: int = 20
+    movement_radius: int = 20   # размер полуовала движения, px

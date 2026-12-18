@@ -1,4 +1,5 @@
-"""Движок: порог → объединение → фильтр по размеру → голова/хвост."""
+"""Движок: порог → объединение → фильтр → голова/хвост → трекинг."""
+import math
 import time
 import numpy as np
 from scipy import ndimage as ndi
@@ -24,6 +25,27 @@ class Engine:
                 self.norm[t] = (f - vmin) / (vmax - vmin)
             else:
                 self.norm[t] = 0.0
+
+        self._frame_cache = {}
+        self._frame_cache_key = None
+
+    # ---------- кэш ----------
+
+    @staticmethod
+    def _cluster_cache_key(params):
+        return (params.brightness_pct, params.cluster_radius,
+                params.min_cluster_pixels)
+
+    def _get_frame(self, params, frame_idx):
+        key = self._cluster_cache_key(params)
+        if self._frame_cache_key != key:
+            self._frame_cache = {}
+            self._frame_cache_key = key
+        if frame_idx not in self._frame_cache:
+            self._frame_cache[frame_idx] = self.run(params, frame_idx)
+        return self._frame_cache[frame_idx]
+
+    # ---------- один кадр ----------
 
     def run(self, params, frame_idx: int):
         t0 = time.time()
@@ -72,12 +94,8 @@ class Engine:
             remapped[m] = i
             ys, xs = np.where(m)
 
-            # Скелет строим по расширенной маске — она связна по определению
-            # кластера, поэтому граф не развалится.
             m_dilated = full_labels == old_id
             head, tail = self._find_skeleton_endpoints(m_dilated)
-            # Притягиваем концы к ближайшим ярким пикселям (скелет расширенной
-            # маски чуть выходит за пределы настоящего филамента).
             if head is not None:
                 head = self._snap(head, ys, xs)
             if tail is not None:
@@ -88,7 +106,7 @@ class Engine:
                 'cy': float(ys.mean()),
                 'cx': float(xs.mean()),
                 'size': int(len(ys)),
-                'head': head,   # (y, x) или None
+                'head': head,
                 'tail': tail,
             })
 
@@ -104,19 +122,8 @@ class Engine:
 
     @staticmethod
     def _find_skeleton_endpoints(mask):
-        """Скелетируем маску, строим граф (8-связность) и ищем диаметр
-        двойным BFS.
-
-        BFS-путь всегда простой (не повторяет вершины) — это удовлетворяет
-        требованию «в соседях нет уже пройденных точек, кроме предыдущей».
-        Для скелета без самокасаний (типичный филамент) двойной BFS даёт
-        точный диаметр.
-
-        Возвращает ((y_head, x_head), (y_tail, x_tail)) или (None, None).
-        """
         if not mask.any():
             return None, None
-
         try:
             skel = skeletonize(mask)
         except Exception:
@@ -127,7 +134,6 @@ class Engine:
         if n < 2:
             return None, None
 
-        # Индекс пикселей скелета
         idx = {(int(y), int(x)): i for i, (y, x) in enumerate(zip(ys, xs))}
         adj = [[] for _ in range(n)]
         for i, (y, x) in enumerate(zip(ys, xs)):
@@ -156,12 +162,8 @@ class Engine:
                             far = v
             return far, dist
 
-        # Листья скелета (степень ≤ 1) — кандидаты в концы.
         leaves = [i for i in range(n) if len(adj[i]) <= 1]
-
         if leaves:
-            # Проверяем до 16 листьев (для производительности) — между ними
-            # ищем максимальное расстояние BFS.
             best_len = -1
             best_pair = (leaves[0], leaves[0])
             for leaf in leaves[:16]:
@@ -171,8 +173,6 @@ class Engine:
                     best_pair = (leaf, far)
             a, b = best_pair
         else:
-            # Чистая петля (нет листьев) — берём диаметр через двойной BFS
-            # от произвольной точки. Это половина длины петли.
             a, _ = bfs(0)
             b, _ = bfs(a)
 
@@ -180,10 +180,157 @@ class Engine:
 
     @staticmethod
     def _snap(pt, ys, xs):
-        """Притянуть точку к ближайшему яркому пикселю кластера."""
         if len(ys) == 0:
             return pt
         y, x = pt
         d2 = (ys - y) ** 2 + (xs - x) ** 2
         i = int(np.argmin(d2))
         return (int(ys[i]), int(xs[i]))
+
+    # ---------- полуовалы ----------
+
+    @staticmethod
+    def _oval_params(cluster, params):
+        head = cluster.get('head')
+        tail = cluster.get('tail')
+        if head is None or tail is None:
+            return []
+
+        hy, hx = head
+        ty, tx = tail
+        dy = ty - hy
+        dx = tx - hx
+        length = math.hypot(dy, dx)
+        if length < 1e-6:
+            return []
+
+        dir_y = dy / length
+        dir_x = dx / length
+        L = float(params.movement_radius)
+        W = L * 0.6
+
+        return [
+            {'center': (ty, tx), 'dir': (dir_y, dir_x), 'L': L, 'W': W},
+            {'center': (hy, hx), 'dir': (-dir_y, -dir_x), 'L': L, 'W': W},
+        ]
+
+    @staticmethod
+    def _in_oval(py, px, oval):
+        cy, cx = oval['center']
+        dy, dx = oval['dir']
+        perp_y, perp_x = -dx, dy
+        L, W = oval['L'], oval['W']
+
+        rel_y = py - cy
+        rel_x = px - cx
+        proj = rel_y * dy + rel_x * dx
+        perp = rel_y * perp_y + rel_x * perp_x
+
+        if proj < 0 or proj > L:
+            return False
+        return (proj / L) ** 2 + (perp / W) ** 2 <= 1.0
+
+    # ---------- трекинг всех кадров ----------
+
+    def track_all(self, params, progress_cb=None):
+        results = []
+        prev_clusters = None
+        prev_labels = None
+        next_track_id = 0
+
+        for t in range(self.T):
+            if progress_cb:
+                progress_cb(t, self.T)
+            result = self._get_frame(params, t)
+            clusters = result['clusters']
+            labels = result['labels']
+
+            if prev_clusters is None:
+                for c in clusters:
+                    c['track_id'] = next_track_id
+                    c['_stationary'] = False
+                    c['_matched_by'] = None
+                    next_track_id += 1
+            else:
+                assignments, matched_by_map = self._match_clusters(
+                    prev_clusters, prev_labels,
+                    clusters, labels, params,
+                )
+                for i, c in enumerate(clusters):
+                    if i in assignments:
+                        c['track_id'] = prev_clusters[assignments[i]]['track_id']
+                        mb = matched_by_map.get(i)
+                        c['_matched_by'] = mb
+                        c['_stationary'] = (mb == 'overlap')
+                    else:
+                        c['track_id'] = next_track_id
+                        c['_matched_by'] = 'new'
+                        c['_stationary'] = False
+                        next_track_id += 1
+
+            results.append(result)
+            prev_clusters = clusters
+            prev_labels = labels
+
+        return results
+
+    def _match_clusters(self, prev_clusters, prev_labels,
+                        cur_clusters, cur_labels, params):
+        """Матчинг prev → cur. Возвращает (assignments, matched_by).
+
+        Если prev-кластер был _stationary (совпал по позиции в прошлом
+        переходе), то его полуовал НЕ используется для матчинга.
+        """
+        if not prev_clusters or not cur_clusters:
+            return {}, {}
+
+        max_cur = int(cur_labels.max()) if cur_labels.size else 0
+        max_prev = int(prev_labels.max()) if prev_labels.size else 0
+        if max_cur == 0 or max_prev == 0:
+            return {}, {}
+
+        combined = (prev_labels.astype(np.int64) * (max_cur + 1)
+                    + cur_labels.astype(np.int64)).ravel()
+        counts = np.bincount(combined,
+                             minlength=(max_prev + 1) * (max_cur + 1))
+        overlap_matrix = counts.reshape(max_prev + 1, max_cur + 1)
+
+        prev_ovals = [self._oval_params(c, params) for c in prev_clusters]
+
+        candidates = []
+        for i, c_cur in enumerate(cur_clusters):
+            cy, cx = c_cur['cy'], c_cur['cx']
+            cur_id = c_cur['id']
+            for j, c_prev in enumerate(prev_clusters):
+                prev_id = c_prev['id']
+                score = 0.0
+                matched_by = None
+
+                ov = int(overlap_matrix[prev_id, cur_id])
+                if ov > 0:
+                    score += 100.0 + ov
+                    matched_by = 'overlap'
+
+                # Овал — только если prev НЕ стоял на месте
+                if not c_prev.get('_stationary', False):
+                    for oval in prev_ovals[j]:
+                        if self._in_oval(cy, cx, oval):
+                            score += 10.0
+                            if matched_by is None:
+                                matched_by = 'oval'
+                            break
+
+                if score > 0:
+                    candidates.append((score, i, j, matched_by))
+
+        candidates.sort(reverse=True, key=lambda x: x[0])
+        assignments = {}
+        matched_by_map = {}
+        used_prev = set()
+        for score, i, j, mb in candidates:
+            if i in assignments or j in used_prev:
+                continue
+            assignments[i] = j
+            matched_by_map[i] = mb
+            used_prev.add(j)
+        return assignments, matched_by_map
