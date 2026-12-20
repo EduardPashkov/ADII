@@ -1,0 +1,37 @@
+{
+  "input": "/Users/eduard/Downloads/S0004/stack.tif",
+  "weights": "/Users/eduard/Downloads/adii-main/outputs/unet_v1/best.pt",
+  "weights_sha256": "727e40461f4f5ab106f16f9bb16336fd9562201a8a8a5c06919253374abadd31",
+  "shape": [
+    30,
+    512,
+    512
+  ],
+  "threshold": 0.45,
+  "normalization": {
+    "low": 76.0,
+    "high": 232.0,
+    "rule": "sequence percentiles 0.5,99.8; min/max fallback"
+  },
+  "device": "cpu",
+  "seconds": 25.5406684579998,
+  "frame_metrics": [],
+  "mode": "sensitive_rules",
+  "short_object_rules": {
+    "config": {
+      "low_probability": 0.12,
+      "noise_high": 4.0,
+      "noise_low": 2.0,
+      "min_area": 3,
+      "max_area": 180,
+      "max_length": 30.0,
+      "elongation": 1.8,
+      "motion_radius": 20.0,
+      "min_motion": 1.5,
+      "motion_cosine": 0.5
+    },
+    "included_candidates": 151,
+    "uncertain_candidates": 2707,
+    "note": "Exploratory rules, not biological ground truth. A moving spot is not proof of a filament. Existing trained weights and base mask are unchanged."
+  }
+}
